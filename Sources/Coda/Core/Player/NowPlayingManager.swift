@@ -48,7 +48,9 @@ final class NowPlayingManager {
     private var prewarmTask: Task<Void, Never>?
     private var lockScreenArtworkRequestID: UUID?
     private var lockScreenArtworkRequest: LockScreenArtworkRequest?
+    private var squareLockScreenArtworkRequest: LockScreenArtworkRequest?
     private var preparedLockScreenArtwork: Any?
+    private var preparedSquareLockScreenArtwork: Any?
     private var preparedLockScreenArtworkTrackKey: String?
     private var prewarmedArtwork: [String: (data: Data, preview: UIImage, useFaceFraming: Bool)] = [:]
     private var prewarmedArtworkOrder: [String] = []
@@ -95,6 +97,17 @@ final class NowPlayingManager {
             return .motionVideo
         }
         return .staticFullScreen
+    }
+
+    /// Determines whether toggling Lock Screen artwork preference or motion cover should
+    /// immediately reload artwork (intentionally independent of `lockScreenArtworkStopped`
+    /// so toggling while paused still refreshes the Lock Screen immediately).
+    nonisolated static func shouldLoadLockScreenArtworkOnPreferenceChange(
+        enabled: Bool,
+        lowPowerMode: Bool,
+        hasTrack: Bool
+    ) -> Bool {
+        enabled && !lowPowerMode && hasTrack
     }
 
     // MARK: - Sync & Latency Compensation Math (Tested in AudioStudioSignalTests)
@@ -206,6 +219,27 @@ final class NowPlayingManager {
         return abs(elapsed - predicted) >= 2.0
     }
 
+    nonisolated static func resolvedLockScreenPlaybackState(
+        isPlayingIntent: Bool,
+        rate: Double
+    ) -> MPNowPlayingPlaybackState {
+        (isPlayingIntent || rate > 0) ? .playing : .paused
+    }
+
+    nonisolated static func shouldStopLockScreenArtwork(
+        isPlayingIntent: Bool,
+        rate: Double
+    ) -> Bool {
+        !isPlayingIntent && rate <= 0
+    }
+
+    nonisolated static func effectiveLyricDebounceInterval(
+        hasFullScreenAnimatedArtwork: Bool,
+        isBluetoothOrCar: Bool
+    ) -> TimeInterval {
+        (hasFullScreenAnimatedArtwork && !isBluetoothOrCar) ? 0.85 : minDebounceInterval
+    }
+
     // MARK: - Attachment & Remote Commands
 
     private var isAttached = false
@@ -225,12 +259,7 @@ final class NowPlayingManager {
         }
         isAttached = true
 
-        center.playCommand.isEnabled = true
-        center.pauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.isEnabled = true
-        center.nextTrackCommand.isEnabled = true
-        center.previousTrackCommand.isEnabled = true
-        center.changePlaybackPositionCommand.isEnabled = true
+        configureRemoteCommandAvailability(center)
 
         center.playCommand.addTarget { [weak player] _ in
             PlaybackDiagnostics.note("remote play playing=\(player?.isPlaying == true)")
@@ -261,7 +290,7 @@ final class NowPlayingManager {
             return .success
         }
         center.nextTrackCommand.addTarget { [weak player] _ in
-            guard let player else { return .noActionableNowPlayingItem }
+            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             #if os(iOS)
             player.beginRemoteCommandBackgroundGuard(reason: "remote-next")
             #endif
@@ -269,7 +298,7 @@ final class NowPlayingManager {
             return .success
         }
         center.previousTrackCommand.addTarget { [weak player] _ in
-            guard let player else { return .noActionableNowPlayingItem }
+            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             #if os(iOS)
             player.beginRemoteCommandBackgroundGuard(reason: "remote-previous")
             #endif
@@ -277,12 +306,15 @@ final class NowPlayingManager {
             return .success
         }
         center.changePlaybackPositionCommand.addTarget { [weak player] event in
+            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            player?.seek(to: event.positionTime)
+            #if os(iOS)
+            player.beginRemoteCommandBackgroundGuard(reason: "remote-seek")
+            #endif
+            player.seek(to: event.positionTime)
             return .success
         }
 
-        center.likeCommand.isEnabled = true
         center.likeCommand.localizedTitle = String(localized: "喜欢")
         center.likeCommand.localizedShortTitle = String(localized: "喜欢")
         center.likeCommand.addTarget { [weak player] _ in
@@ -294,11 +326,21 @@ final class NowPlayingManager {
             return .success
         }
 
+        updateBookmarkModeCommandTitle(for: player.playbackMode)
+        center.bookmarkCommand.addTarget { [weak player] _ in
+            guard let player else { return .noActionableNowPlayingItem }
+            Task { @MainActor in
+                player.cyclePlaybackModeForExternalControl()
+                NowPlayingManager.shared.updateBookmarkModeCommandTitle(for: player.playbackMode)
+            }
+            return .success
+        }
+
         center.changeShuffleModeCommand.addTarget { [weak player] event in
             guard let player,
                   let event = event as? MPChangeShuffleModeCommandEvent else { return .commandFailed }
             let wantOn = event.shuffleType != .off
-            if player.shuffleEnabled != wantOn { player.toggleShuffle() }
+            player.applyExternalShuffle(wantOn)
             return .success
         }
         center.changeRepeatModeCommand.addTarget { [weak player] event in
@@ -310,38 +352,38 @@ final class NowPlayingManager {
             case .all: .all
             default: nil
             }
-            if let target, player.repeatMode != target { player.repeatMode = target }
+            if let target { player.applyExternalRepeat(target) }
             return .success
         }
     }
 
     private func bindPlayerObservers(player: PlayerService, center: MPRemoteCommandCenter) {
         playbackStateCancellables.removeAll()
-        #if os(macOS)
-        player.$queueOrder
-            .map { $0 == .shuffled }
+        player.$playbackMode
             .removeDuplicates()
-            .sink { enabled in
-                center.changeShuffleModeCommand.currentShuffleType = enabled ? .items : .off
-            }
-            .store(in: &playbackStateCancellables)
-        #else
-        player.$shuffleEnabled
-            .removeDuplicates()
-            .sink { enabled in
-                center.changeShuffleModeCommand.currentShuffleType = enabled ? .items : .off
-            }
-            .store(in: &playbackStateCancellables)
-        #endif
-
-        player.$repeatMode
-            .removeDuplicates()
-            .sink { mode in
-                center.changeRepeatModeCommand.currentRepeatType = switch mode {
-                case .off: .off
-                case .one: .one
-                case .all: .all
+            .sink { [weak self] mode in
+                self?.updateBookmarkModeCommandTitle(for: mode)
+                switch mode {
+                case .shuffle:
+                    center.changeShuffleModeCommand.currentShuffleType = .items
+                    center.changeRepeatModeCommand.currentRepeatType = .all
+                case .singleLoop:
+                    center.changeShuffleModeCommand.currentShuffleType = .off
+                    center.changeRepeatModeCommand.currentRepeatType = .one
+                case .listLoop:
+                    center.changeShuffleModeCommand.currentShuffleType = .off
+                    center.changeRepeatModeCommand.currentRepeatType = .all
+                case .sequential, .roaming:
+                    center.changeShuffleModeCommand.currentShuffleType = .off
+                    center.changeRepeatModeCommand.currentRepeatType = .off
                 }
+            }
+            .store(in: &playbackStateCancellables)
+
+        AccountStore.shared.$likedTrackIDs
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshLikeState()
             }
             .store(in: &playbackStateCancellables)
 
@@ -404,34 +446,94 @@ final class NowPlayingManager {
         MPRemoteCommandCenter.shared().likeCommand.isActive = AccountStore.shared.isLiked(track.id)
     }
 
-    func reassertRemoteCommands() {
-        #if os(iOS)
-        UIApplication.shared.beginReceivingRemoteControlEvents()
-        #endif
-        let center = MPRemoteCommandCenter.shared()
+    func updateBookmarkModeCommandTitle(for mode: PlaybackMode) {
+        let bookmark = MPRemoteCommandCenter.shared().bookmarkCommand
+        bookmark.localizedTitle = "切换播放模式（当前：\(mode.shortTitle)）"
+        bookmark.localizedShortTitle = "模式·\(mode.shortTitle)"
+        bookmark.isActive = (mode == .shuffle || mode == .roaming)
+    }
+
+    private func configureRemoteCommandAvailability(_ center: MPRemoteCommandCenter) {
         center.playCommand.isEnabled = true
         center.pauseCommand.isEnabled = true
         center.togglePlayPauseCommand.isEnabled = true
         center.nextTrackCommand.isEnabled = true
         center.previousTrackCommand.isEnabled = true
         center.changePlaybackPositionCommand.isEnabled = true
-        center.likeCommand.isEnabled = true
+        center.changeShuffleModeCommand.isEnabled = true
+        center.changeRepeatModeCommand.isEnabled = true
+
+        // Place playback mode switching inside the native translucent Lock Screen media card's
+        // left feedback slot (without creating a separate black Live Activity bar or taking over
+        // the Dynamic Island).
+        switch SettingsManager.shared.lockScreenLeftActionStyle {
+        case .likeAndModeMenu:
+            center.likeCommand.isEnabled = true
+            center.bookmarkCommand.isEnabled = true
+        case .modeCycleOnly:
+            center.likeCommand.isEnabled = false
+            center.bookmarkCommand.isEnabled = true
+        case .likeOnly:
+            center.likeCommand.isEnabled = true
+            center.bookmarkCommand.isEnabled = false
+        }
+        if let mode = player?.playbackMode {
+            updateBookmarkModeCommandTitle(for: mode)
+        }
+
+        // Explicitly disable competing commands that can displace prev/next/scrubber
+        // on the Lock Screen after AVKit, WKWebView, or system media interactions.
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
+        center.seekForwardCommand.isEnabled = false
+        center.seekBackwardCommand.isEnabled = false
+        center.dislikeCommand.isEnabled = false
+        center.ratingCommand.isEnabled = false
+        center.changePlaybackRateCommand.isEnabled = false
     }
 
-    func forceRefresh(player: PlayerService) {
+    func reassertRemoteCommands() {
+        #if os(iOS)
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+        #endif
+        configureRemoteCommandAvailability(MPRemoteCommandCenter.shared())
+    }
+
+    func forceRefresh(player: PlayerService, rebuildLockScreenArtwork: Bool = false) {
         reassertRemoteCommands()
         guard let track = player.currentTrack else { return }
+        #if os(iOS)
+        if #available(iOS 26.0, *), rebuildLockScreenArtwork {
+            prewarmTask?.cancel()
+            prewarmTask = nil
+            prewarmedArtwork = [:]
+            prewarmedArtworkOrder = []
+            lockScreenArtworkStopped = false
+            removeLockScreenArtwork(publish: false)
+        }
+        #endif
         let dur = player.duration > 0 ? player.duration : track.duration
-        updateMetadata(for: track, duration: dur, elapsed: player.livePlaybackTime, rate: player.isPlaying ? Double(AudioStudioManager.shared.tuning.effectivePlaybackRate) : 0.0)
+        updateMetadata(
+            for: track,
+            duration: dur,
+            elapsed: player.livePlaybackTime,
+            rate: player.isPlaying ? Double(AudioStudioManager.shared.tuning.effectivePlaybackRate) : 0.0,
+            forceArtworkReload: rebuildLockScreenArtwork
+        )
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval,
-                        elapsed: TimeInterval = 0.0, rate: Double = 1.0) {
+                        elapsed: TimeInterval = 0.0, rate: Double = 1.0,
+                        forceArtworkReload: Bool = false) {
         let safeDuration = duration.isFinite && duration > 0 ? duration : max(track.duration, 1)
-        let safeElapsed = elapsed.isFinite && elapsed >= 0 ? min(elapsed, safeDuration) : 0
+        let snapshot = playbackSnapshot(for: track, duration: safeDuration)
+            ?? NowPlayingClockSnapshot(elapsed: elapsed, rate: rate, duration: safeDuration)
+        let safeElapsed = snapshot.elapsed
+        let rate = snapshot.rate
         let trackKey = "\(track.provider.rawValue):\(track.id):\(track.name)"
         let sameTrack = (baseTrackKey == trackKey)
-        let artworkChanged = !sameTrack
+        let artworkChanged = forceArtworkReload
+            || !sameTrack
             || representedTrack?.album.picUrl != track.album.picUrl
             || info[MPMediaItemPropertyArtwork] == nil
         let previousInfo = info
@@ -482,7 +584,7 @@ final class NowPlayingManager {
             MPNowPlayingInfoPropertyExternalContentIdentifier: trackKey,
         ]
         if let player {
-            let count = max(player.queue.count, 1)
+            let count = max(player.activeQueue.count, 1)
             let idx = min(max(0, player.currentIndex), count - 1)
             nextInfo[MPNowPlayingInfoPropertyPlaybackQueueIndex] = idx
             nextInfo[MPNowPlayingInfoPropertyPlaybackQueueCount] = count
@@ -543,16 +645,21 @@ final class NowPlayingManager {
                 // Hold the previous song's fullscreen artwork across the switch instead of
                 // dropping back to square while the new cover + 3:4 preview prepare.
                 nextInfo[MPNowPlayingInfoProperty3x4AnimatedArtwork] = previousInfo[MPNowPlayingInfoProperty3x4AnimatedArtwork]
+                nextInfo[MPNowPlayingInfoProperty1x1AnimatedArtwork] = previousInfo[MPNowPlayingInfoProperty1x1AnimatedArtwork]
             }
         }
         #endif
 
         info = nextInfo
-        lastElapsedPushUptime = ProcessInfo.processInfo.systemUptime
-        lastElapsedPushValue = safeElapsed
-        lastElapsedPushRate = rate
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
+        let isPlayingIntent = player?.isPlaying ?? (rate > 0)
+        publishMetadata(snapshot: snapshot)
+        MPNowPlayingInfoCenter.default().playbackState = Self.resolvedLockScreenPlaybackState(
+            isPlayingIntent: isPlayingIntent,
+            rate: rate
+        )
+        if artworkChanged || previousInfo.isEmpty {
+            reassertRemoteCommands()
+        }
         refreshLikeState()
 
         if !artworkChanged {
@@ -594,7 +701,17 @@ final class NowPlayingManager {
 
     private func loadCachedArtwork(for track: Track, expectedTrackKey: String) {
         artworkTask?.cancel()
-        guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
+        guard let url = track.album.picUrl?.resizedImageURL(1024) else {
+            #if os(iOS)
+            if #available(iOS 26.0, *),
+               preparedLockScreenArtworkTrackKey != expectedTrackKey {
+                removeLockScreenArtwork(publish: false)
+            }
+            #endif
+            info.removeValue(forKey: MPMediaItemPropertyArtwork)
+            publishMetadata()
+            return
+        }
         artworkTask = Task { [weak self] in
             var appliedOnce = false
             let apply: ImageCache.CachedImageHandler = { [weak self] image in
@@ -631,9 +748,13 @@ final class NowPlayingManager {
                     self.pendingSquareArtwork = nil
                     self.pendingSquareTrackKey = nil
                 }
+                if #available(iOS 26.0, *),
+                   self.preparedLockScreenArtworkTrackKey != expectedTrackKey {
+                    self.removeLockScreenArtwork(publish: false)
+                }
                 #endif
                 self.info[MPMediaItemPropertyArtwork] = artwork
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+                self.publishMetadata()
                 #if os(iOS)
                 let currentlyPlaying = (self.player?.isPlaying ?? false)
                     && ((self.info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? 0) > 0)
@@ -649,14 +770,17 @@ final class NowPlayingManager {
             if let image = await ImageCache.shared.image(for: url, onCachedImage: apply) {
                 apply(image)
             } else {
+                guard let self, !Task.isCancelled, self.baseTrackKey == expectedTrackKey else { return }
                 #if os(iOS)
                 if #available(iOS 26.0, *),
-                   SettingsManager.shared.lockScreenFullScreenArtworkEnabled,
-                   let self, !Task.isCancelled,
-                   self.baseTrackKey == expectedTrackKey {
-                    self.removeLockScreenArtwork()
+                   self.preparedLockScreenArtworkTrackKey != expectedTrackKey {
+                    self.removeLockScreenArtwork(publish: false)
                 }
                 #endif
+                if !appliedOnce {
+                    self.info.removeValue(forKey: MPMediaItemPropertyArtwork)
+                    self.publishMetadata()
+                }
             }
         }
     }
@@ -783,11 +907,27 @@ final class NowPlayingManager {
 
         let now = ProcessInfo.processInfo.systemUptime
         let elapsedSinceLast = now - lastLyricPushUptime
-        if !immediate && elapsedSinceLast < Self.minDebounceInterval {
-            let wait = Self.minDebounceInterval - elapsedSinceLast
+        let hasFullScreenAnimatedArtwork: Bool = {
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                return settings.lockScreenFullScreenArtworkEnabled
+                    && !settings.lowPowerMode
+                    && info[MPNowPlayingInfoProperty3x4AnimatedArtwork] != nil
+            }
+            #endif
+            return false
+        }()
+        let minInterval = Self.effectiveLyricDebounceInterval(
+            hasFullScreenAnimatedArtwork: hasFullScreenAnimatedArtwork,
+            isBluetoothOrCar: isBluetoothOrCar
+        )
+        let shouldThrottle = elapsedSinceLast < minInterval
+            && (!immediate || (hasFullScreenAnimatedArtwork && !isBluetoothOrCar && isPlaying))
+        if shouldThrottle {
+            let wait = minInterval - elapsedSinceLast
             pendingLyricTask?.cancel()
             pendingLyricTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(wait))
+                try? await Task.sleep(for: .seconds(max(0.05, wait)))
                 guard !Task.isCancelled else { return }
                 self?.refreshBluetoothLyricsState(immediate: true)
             }
@@ -800,7 +940,7 @@ final class NowPlayingManager {
         info[MPMediaItemPropertyTitle] = display.title
         info[MPMediaItemPropertyArtist] = display.artist
         info[MPMediaItemPropertyAlbumTitle] = display.album
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        publishMetadata()
     }
 
     #if os(iOS)
@@ -824,7 +964,7 @@ final class NowPlayingManager {
                 coverRenderTask = nil
                 renderedArtworkLyricKey = "plain:\(trackKey)"
                 info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: baseImage.size) { _ in baseImage }
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                publishMetadata()
             }
             return
         }
@@ -841,7 +981,7 @@ final class NowPlayingManager {
                 guard let self, self.baseTrackKey == trackKey, self.renderedArtworkLyricKey == renderKey else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: composed.size) { _ in composed }
                 self.info[MPMediaItemPropertyArtwork] = artwork
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+                self.publishMetadata()
             }
         }
     }
@@ -953,6 +1093,12 @@ final class NowPlayingManager {
                 guard let self,
                       self.baseTrackKey == expectedTrackKey,
                       self.representedTrack?.album.picUrl == picUrl else { return }
+                guard SettingsManager.shared.lockScreenFullScreenArtworkEnabled,
+                      !SettingsManager.shared.lowPowerMode else {
+                    self.artworkData = nil
+                    self.loadCachedArtwork(for: track, expectedTrackKey: expectedTrackKey)
+                    return
+                }
                 guard let image = UIImage(data: data) else {
                     self.loadCachedArtwork(for: track, expectedTrackKey: expectedTrackKey)
                     return
@@ -970,8 +1116,11 @@ final class NowPlayingManager {
                 if !self.prepareLockScreenArtwork(fallbackImage: image) {
                     self.pendingSquareArtwork = nil
                     self.pendingSquareTrackKey = nil
+                    if self.preparedLockScreenArtworkTrackKey != expectedTrackKey {
+                        self.removeLockScreenArtwork(publish: false)
+                    }
                     self.info[MPMediaItemPropertyArtwork] = artwork
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+                    self.publishMetadata()
                 }
             } catch {
                 guard !Task.isCancelled, let self,
@@ -988,14 +1137,29 @@ final class NowPlayingManager {
         prewarmedArtwork = [:]
         prewarmedArtworkOrder = []
         removeLockScreenArtwork()
-        if !lockScreenArtworkStopped,
-           SettingsManager.shared.lockScreenFullScreenArtworkEnabled,
-           !SettingsManager.shared.lowPowerMode,
-           let track = representedTrack,
-           let trackKey = baseTrackKey {
+        if SettingsManager.shared.lockScreenFullScreenArtworkEnabled,
+           !SettingsManager.shared.lowPowerMode {
+            lockScreenArtworkStopped = false
+            if Self.shouldLoadLockScreenArtworkOnPreferenceChange(
+                enabled: SettingsManager.shared.lockScreenFullScreenArtworkEnabled,
+                lowPowerMode: SettingsManager.shared.lowPowerMode,
+                hasTrack: representedTrack != nil && baseTrackKey != nil
+            ), let track = representedTrack, let trackKey = baseTrackKey {
+                artworkTask?.cancel()
+                loadArtwork(for: track, expectedTrackKey: trackKey)
+            } else if let player, player.currentTrack != nil {
+                forceRefresh(player: player, rebuildLockScreenArtwork: true)
+                return
+            }
+        } else {
             artworkTask?.cancel()
-            loadArtwork(for: track, expectedTrackKey: trackKey)
+            artworkTask = nil
+            artworkData = nil
+            if let track = representedTrack, let trackKey = baseTrackKey {
+                loadCachedArtwork(for: track, expectedTrackKey: trackKey)
+            }
         }
+        reassertRemoteCommands()
     }
 
     /// Marks animated artwork as paused without removing the already-published fullscreen cover
@@ -1018,11 +1182,13 @@ final class NowPlayingManager {
         pendingSquareTrackKey = nil
         lockScreenArtworkRequest?.cancel()
         lockScreenArtworkRequest = nil
+        squareLockScreenArtworkRequest?.cancel()
+        squareLockScreenArtworkRequest = nil
         lockScreenArtworkRequestID = nil
     }
 
     @available(iOS 26.0, *)
-    private func removeLockScreenArtwork() {
+    private func removeLockScreenArtwork(publish: Bool = true) {
         lockScreenArtworkTask?.cancel()
         lockScreenArtworkTask = nil
         motionArtworkTask?.cancel()
@@ -1032,14 +1198,17 @@ final class NowPlayingManager {
         pendingSquareTrackKey = nil
         lockScreenArtworkRequest?.cancel()
         lockScreenArtworkRequest = nil
+        squareLockScreenArtworkRequest?.cancel()
+        squareLockScreenArtworkRequest = nil
         preparedLockScreenArtwork = nil
+        preparedSquareLockScreenArtwork = nil
         preparedLockScreenArtworkTrackKey = nil
         Task { await LockScreenArtworkStore.shared.noteArtworkRemoved() }
         info.removeValue(forKey: MPNowPlayingInfoProperty3x4AnimatedArtwork)
         info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
         lockScreenArtworkRequestID = nil
-        if baseTrackKey != nil {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        if publish, baseTrackKey != nil {
+            publishMetadata()
         }
     }
 
@@ -1074,7 +1243,37 @@ final class NowPlayingManager {
         return artwork
     }
 
-    /// Upgrades the Lock Screen 3:4 artwork slot to the real Apple Music animated video cover
+    @available(iOS 26.0, *)
+    private func makeSquareMotionLockScreenArtwork(
+        trackKey: String,
+        trackID: Int,
+        videoURL: URL,
+        previewImage: UIImage?,
+        fallbackImage: UIImage
+    ) -> MPMediaItemAnimatedArtwork {
+        let requestID = UUID()
+        Self.lockScreenArtworkLogger.notice("Publishing 1:1 motion Lock Screen artwork for song \(trackID, privacy: .public), request \(requestID, privacy: .public)")
+        let request = LockScreenArtworkRequest(id: requestID, squareMotionVideoURL: videoURL)
+        let artwork = MPMediaItemAnimatedArtwork(
+            artworkID: LockScreenArtworkStore.squareMotionIdentifier(videoURL: videoURL),
+            previewImageRequestHandler: { _ in
+                if let previewImage { return previewImage }
+                guard let preview = try? await LockScreenArtworkStore.shared.squareMotionPreviewData(from: videoURL),
+                      let image = UIImage(data: preview) else {
+                    return fallbackImage
+                }
+                return image
+            },
+            videoAssetFileURLRequestHandler: { _ in await request.fileURL() }
+        )
+        squareLockScreenArtworkRequest = request
+        preparedSquareLockScreenArtwork = artwork
+        preparedLockScreenArtworkTrackKey = trackKey
+        publishedMotionTrackKey = trackKey
+        return artwork
+    }
+
+    /// Upgrades the Lock Screen 3:4 & 1:1 artwork slots to the real Apple Music animated video cover
     /// whenever one is cached or finishes downloading (#28), instead of leaving it frozen.
     @available(iOS 26.0, *)
     private func scheduleMotionLockScreenArtworkUpgrade(
@@ -1083,14 +1282,15 @@ final class NowPlayingManager {
         fallbackImage: UIImage?
     ) {
         let settings = SettingsManager.shared
+        let supportedKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+        let supports3x4 = supportedKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
+        let supports1x1 = supportedKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork)
         guard settings.motionCoverEnabled,
               settings.lockScreenFullScreenArtworkEnabled,
               !settings.lowPowerMode,
               !lockScreenArtworkStopped,
               publishedMotionTrackKey != trackKey,
-              MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys.contains(
-                MPNowPlayingInfoProperty3x4AnimatedArtwork
-              ) else { return }
+              supports3x4 || supports1x1 else { return }
 
         motionArtworkTask?.cancel()
         motionArtworkTask = Task { [weak self] in
@@ -1109,24 +1309,46 @@ final class NowPlayingManager {
                   SettingsManager.shared.lockScreenFullScreenArtworkEnabled,
                   !SettingsManager.shared.lowPowerMode else { return }
 
-            let previewData = try? await LockScreenArtworkStore.shared.motionPreviewData(from: videoURL)
+            let previewData = supports3x4 ? (try? await LockScreenArtworkStore.shared.motionPreviewData(from: videoURL)) : nil
+            let squarePreviewData = supports1x1 ? (try? await LockScreenArtworkStore.shared.squareMotionPreviewData(from: videoURL)) : nil
             guard !Task.isCancelled,
                   self.baseTrackKey == trackKey,
                   !self.lockScreenArtworkStopped else { return }
 
-            let fallback = fallbackImage ?? self.baseArtworkImage ?? (previewData.flatMap(UIImage.init(data:)))
+            let fallback = fallbackImage ?? self.baseArtworkImage
+                ?? (previewData.flatMap(UIImage.init(data:)))
+                ?? (squarePreviewData.flatMap(UIImage.init(data:)))
             guard let fallback else { return }
-            let preview = previewData.flatMap(UIImage.init(data:)) ?? fallback
             self.mergePendingSquareArtwork(for: trackKey)
-            self.info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = self.makeMotionLockScreenArtwork(
-                trackKey: trackKey,
-                trackID: track.id,
-                videoURL: videoURL,
-                previewImage: preview,
-                fallbackImage: fallback
-            )
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
-            Task { await LockScreenArtworkStore.shared.noteMotionArtworkPublished(videoURL: videoURL) }
+            if supports3x4 {
+                let preview = previewData.flatMap(UIImage.init(data:)) ?? fallback
+                self.info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = self.makeMotionLockScreenArtwork(
+                    trackKey: trackKey,
+                    trackID: track.id,
+                    videoURL: videoURL,
+                    previewImage: preview,
+                    fallbackImage: fallback
+                )
+            }
+            if supports1x1 {
+                let sqPreview = squarePreviewData.flatMap(UIImage.init(data:)) ?? fallback
+                self.info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = self.makeSquareMotionLockScreenArtwork(
+                    trackKey: trackKey,
+                    trackID: track.id,
+                    videoURL: videoURL,
+                    previewImage: sqPreview,
+                    fallbackImage: fallback
+                )
+            }
+            self.publishMetadata()
+            Task {
+                if supports3x4 {
+                    await LockScreenArtworkStore.shared.noteMotionArtworkPublished(videoURL: videoURL)
+                }
+                if supports1x1 {
+                    await LockScreenArtworkStore.shared.noteSquareMotionArtworkPublished(videoURL: videoURL)
+                }
+            }
         }
     }
 
@@ -1259,16 +1481,37 @@ final class NowPlayingManager {
             lockScreenFullScreenEnabled: settings.lockScreenFullScreenArtworkEnabled,
             lowPowerMode: settings.lowPowerMode
         ) == .motionVideo, let motionURL = MotionCoverStore.shared.cached(for: track) {
+            let supportedKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+            let supports3x4 = supportedKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
+            let supports1x1 = supportedKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork)
             mergePendingSquareArtwork(for: trackKey)
-            info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = makeMotionLockScreenArtwork(
-                trackKey: trackKey,
-                trackID: track.id,
-                videoURL: motionURL,
-                previewImage: previewImage,
-                fallbackImage: fallbackImage
-            )
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-            Task { await LockScreenArtworkStore.shared.noteMotionArtworkPublished(videoURL: motionURL) }
+            if supports3x4 {
+                info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = makeMotionLockScreenArtwork(
+                    trackKey: trackKey,
+                    trackID: track.id,
+                    videoURL: motionURL,
+                    previewImage: previewImage,
+                    fallbackImage: fallbackImage
+                )
+            }
+            if supports1x1 {
+                info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = makeSquareMotionLockScreenArtwork(
+                    trackKey: trackKey,
+                    trackID: track.id,
+                    videoURL: motionURL,
+                    previewImage: nil,
+                    fallbackImage: fallbackImage
+                )
+            }
+            publishMetadata()
+            Task {
+                if supports3x4 {
+                    await LockScreenArtworkStore.shared.noteMotionArtworkPublished(videoURL: motionURL)
+                }
+                if supports1x1 {
+                    await LockScreenArtworkStore.shared.noteSquareMotionArtworkPublished(videoURL: motionURL)
+                }
+            }
             lockScreenArtworkTask = nil
             maybePrewarmNextLockScreenArtwork()
             return
@@ -1283,7 +1526,7 @@ final class NowPlayingManager {
             previewImage: previewImage,
             fallbackImage: fallbackImage
         )
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        publishMetadata()
         Task { await LockScreenArtworkStore.shared.noteArtworkPublished(data: data, useFaceFraming: useFaceFraming) }
         lockScreenArtworkTask = nil
         scheduleMotionLockScreenArtworkUpgrade(for: track, trackKey: trackKey, fallbackImage: fallbackImage)
@@ -1349,6 +1592,30 @@ final class NowPlayingManager {
     }
     #endif
 
+    /// Cover, title and lyric changes republish the entire system dictionary.
+    /// Reusing its old timestamp would rewind the OS clock at every line.
+    /// Never borrow the clock of a different item during a queue hand-off.
+    private func playbackSnapshot(for track: Track?, duration: TimeInterval?) -> NowPlayingClockSnapshot? {
+        guard PlaybackEnhancements.usesLiveClock(), let track, let player,
+              let current = player.currentTrack, current.id == track.id, current.provider == track.provider else {
+            return nil
+        }
+        return NowPlayingClockSnapshot(elapsed: player.livePlaybackTime, rate: player.nowPlayingRate, duration: duration)
+    }
+
+    private func publishMetadata(snapshot explicit: NowPlayingClockSnapshot? = nil) {
+        guard !info.isEmpty else { return }
+        if let snapshot = explicit ?? playbackSnapshot(for: representedTrack,
+                                                        duration: info[MPMediaItemPropertyPlaybackDuration] as? Double) {
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = snapshot.elapsed
+            info[MPNowPlayingInfoPropertyPlaybackRate] = snapshot.rate
+            lastElapsedPushUptime = ProcessInfo.processInfo.systemUptime
+            lastElapsedPushValue = snapshot.elapsed
+            lastElapsedPushRate = snapshot.rate
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
     func updateDuration(_ duration: TimeInterval) {
         guard !info.isEmpty, duration.isFinite, duration > 0 else { return }
         if let existing = info[MPMediaItemPropertyPlaybackDuration] as? TimeInterval,
@@ -1356,12 +1623,16 @@ final class NowPlayingManager {
             return
         }
         info[MPMediaItemPropertyPlaybackDuration] = duration
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        publishMetadata()
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double, force: Bool = false) {
         guard !info.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let snapshot = NowPlayingClockSnapshot(
+            elapsed: elapsed, rate: PlaybackEnhancements.usesLiveClock() ? (player?.nowPlayingRate ?? rate) : rate,
+            duration: info[MPMediaItemPropertyPlaybackDuration] as? Double)
+        let elapsed = snapshot.elapsed, rate = snapshot.rate
         let shouldPush = Self.shouldPushElapsedUpdate(
             elapsed: elapsed,
             rate: rate,
@@ -1372,32 +1643,45 @@ final class NowPlayingManager {
         )
         guard shouldPush else { return }
 
-        lastElapsedPushUptime = now
-        lastElapsedPushValue = elapsed
-        lastElapsedPushRate = rate
-
+        let isPlayingIntent = player?.isPlaying ?? (rate > 0)
         #if os(iOS)
-        if #available(iOS 26.0, *), rate > 0, lockScreenArtworkStopped {
+        if #available(iOS 26.0, *), (isPlayingIntent || rate > 0), lockScreenArtworkStopped {
             lockScreenArtworkStopped = false
-            if let prepared = preparedLockScreenArtwork,
-               preparedLockScreenArtworkTrackKey == baseTrackKey {
-                info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = prepared
+            if preparedLockScreenArtworkTrackKey == baseTrackKey {
+                if let prepared = preparedLockScreenArtwork {
+                    info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = prepared
+                }
+                if let preparedSquare = preparedSquareLockScreenArtwork {
+                    info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = preparedSquare
+                }
+                if let track = representedTrack,
+                   let trackKey = baseTrackKey,
+                   SettingsManager.shared.motionCoverEnabled,
+                   publishedMotionTrackKey != trackKey {
+                    scheduleMotionLockScreenArtworkUpgrade(
+                        for: track,
+                        trackKey: trackKey,
+                        fallbackImage: baseArtworkImage
+                    )
+                }
             } else if lockScreenArtworkTask == nil, representedTrack != nil {
                 prepareLockScreenArtwork()
             }
         }
         #endif
 
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
-        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
+        publishMetadata(snapshot: snapshot)
+        MPNowPlayingInfoCenter.default().playbackState = Self.resolvedLockScreenPlaybackState(
+            isPlayingIntent: isPlayingIntent,
+            rate: rate
+        )
         #if os(iOS)
-        if #available(iOS 26.0, *), rate == 0 {
+        if #available(iOS 26.0, *), Self.shouldStopLockScreenArtwork(isPlayingIntent: isPlayingIntent, rate: rate) {
             stopLockScreenArtwork()
         }
         #endif
-        if rate == 0 || BluetoothAudioMonitor.shared.isRouteBluetoothOrCar
+        if Self.shouldStopLockScreenArtwork(isPlayingIntent: isPlayingIntent, rate: rate)
+            || BluetoothAudioMonitor.shared.isRouteBluetoothOrCar
             || SettingsManager.shared.lockScreenLyricsEnabled
             || SettingsManager.shared.lockScreenCoverLyricsEnabled {
             refreshBluetoothLyricsState(immediate: true)

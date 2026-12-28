@@ -74,26 +74,12 @@ struct AudioStudioSignalTests {
         #expect(!stats.shouldDefer(scriptID, platform: platform))
     }
 
-    @Test func allEightBundledPluginsAndStudioSourcesExist() async throws {
+    @Test func publicBuildShipsNoBundledPluginsOrStudioSources() async throws {
         let (urls, sourcesURL) = await MainActor.run {
             (PluginManager.bundledPluginURLs, CustomSourceStore.bundledStudioSourcesURL)
         }
-        let ids = Set(urls.map { $0.deletingPathExtension().lastPathComponent })
-        let expected: Set<String> = [
-            "bodian", "kugou", "kuwo", "netease", "qishui", "qq", "spotify", "youtube-music"
-        ]
-        #expect(urls.count == 8)
-        #expect(ids == expected)
-        for url in urls {
-            let data = try Data(contentsOf: url)
-            let staging = FileManager.default.temporaryDirectory.appendingPathComponent("plugin-check-\(UUID())", isDirectory: true)
-            defer { try? FileManager.default.removeItem(at: staging) }
-            try PluginArchive.extract(data, to: staging)
-            let manifestData = try Data(contentsOf: staging.appendingPathComponent("plugin.json"))
-            let manifest = try JSONDecoder().decode(PluginManifest.self, from: manifestData)
-            try manifest.validate(hostVersion: "0.1.7")
-        }
-        #expect(sourcesURL != nil)
+        #expect(urls.isEmpty)
+        #expect(sourcesURL == nil)
     }
 
     @Test func qualityProbeRejectsInvalidAndHonorsTimeout() async {
@@ -2042,11 +2028,16 @@ struct AudioStudioSignalTests {
         )
         #expect(interactive60.preferredFPS == 60 && interactive60.maximumFPS == 60)
 
-        // Low Power Mode & Serious thermal state gracefully throttle down to stay cool
+        // Eco/low-power & serious thermal keep fluid 60fps interaction; only critical thermal drops to 30fps.
         let ecoInteractive = DisplayRefreshPolicy.cadence(
             for: .interactive, displayMaxFPS: 120, appLowPowerMode: true, systemLowPowerMode: false, thermalState: .nominal
         )
-        #expect(ecoInteractive.preferredFPS == 30)
+        #expect(ecoInteractive.preferredFPS == 60)
+
+        let criticalInteractive = DisplayRefreshPolicy.cadence(
+            for: .interactive, displayMaxFPS: 120, appLowPowerMode: false, systemLowPowerMode: false, thermalState: .critical
+        )
+        #expect(criticalInteractive.preferredFPS == 30)
 
         let warmFluidIdle = DisplayRefreshPolicy.cadence(
             for: .fluidBackdropIdle, displayMaxFPS: 120, appLowPowerMode: false, systemLowPowerMode: false, thermalState: .serious
@@ -2410,5 +2401,248 @@ struct AudioStudioSignalTests {
         )
         #expect(rankedTimeline.count == 2)
         #expect(rankedTimeline[0].hit.id == "studio-1")
+    }
+
+    @Test("Lock Screen artwork preference reload policy ignores paused state but respects low-power & track presence")
+    func lockScreenArtworkPreferenceReloadPolicy() {
+        #expect(NowPlayingManager.shouldLoadLockScreenArtworkOnPreferenceChange(
+            enabled: true, lowPowerMode: false, hasTrack: true
+        ))
+        #expect(!NowPlayingManager.shouldLoadLockScreenArtworkOnPreferenceChange(
+            enabled: false, lowPowerMode: false, hasTrack: true
+        ))
+        #expect(!NowPlayingManager.shouldLoadLockScreenArtworkOnPreferenceChange(
+            enabled: true, lowPowerMode: true, hasTrack: true
+        ))
+        #expect(!NowPlayingManager.shouldLoadLockScreenArtworkOnPreferenceChange(
+            enabled: true, lowPowerMode: false, hasTrack: false
+        ))
+    }
+
+    @Test("B130 regressions: LocalHistoryRecorder toggling stats mid-song never backfills muted seconds")
+    @MainActor
+    func localHistoryRecorderStatsToggleMidSong() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("coda-hist-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let history = LocalPlaybackHistory(file: dir.appendingPathComponent("history.json"))
+        let log = ListeningLog(
+            directory: dir.appendingPathComponent("log"),
+            device: .init(id: "test", name: "Test", kind: .other)
+        )
+        await history.load()
+        await log.load()
+        var now = 100.0
+        var statsEnabled = false
+        let recorder = LocalHistoryRecorder(
+            history: history, log: log, clock: { now }, now: { Date(timeIntervalSince1970: now) },
+            isLoggingEnabled: { statsEnabled }
+        )
+
+        let track = LocalAudioItem(
+            id: 777001, filePath: "/mock/t.flac", fileName: "t.flac", folderName: "m",
+            formatExtension: "flac", fileSize: 1000, modifiedAt: Date(timeIntervalSince1970: 1),
+            title: "ToggleTest", artist: "ArtistA", album: "AlbumA", durationMS: 200_000,
+            artworkPath: nil, isManagedCopy: true
+        ).track
+
+        // 0..40s with stats OFF, 40..50s with stats ON -> must record ~10s, NOT 50s.
+        recorder.begin(track)
+        for sec in 0...40 {
+            now = 100.0 + Double(sec)
+            recorder.sample(position: Double(sec), advancing: true)
+        }
+        #expect(history.tracks.count == 1)
+        #expect(log.events.isEmpty)
+
+        statsEnabled = true
+        for sec in 41...50 {
+            now = 100.0 + Double(sec)
+            recorder.sample(position: Double(sec), advancing: true)
+        }
+        recorder.finish()
+        let total = log.events.reduce(0.0) { $0 + $1.seconds }
+        #expect(total >= 8.0 && total <= 11.0)
+    }
+
+    @Test("B130 perf: spreadConsecutiveArtists with limit handles 500 single-artist tracks cleanly")
+    func spreadConsecutiveArtistsLimitPerf() {
+        func makeItem(_ id: Int, artist: String) -> Track {
+            LocalAudioItem(
+                id: id, filePath: "/mock/\(id).flac", fileName: "\(id).flac", folderName: "m",
+                formatExtension: "flac", fileSize: 1000, modifiedAt: Date(timeIntervalSince1970: 1),
+                title: "Song \(id)", artist: artist, album: "Alb", durationMS: 180_000,
+                artworkPath: nil, isManagedCopy: true
+            ).track
+        }
+        let sameArtist = (1...500).map { makeItem($0, artist: "Solo") }
+        let result = UserTasteProfile.spreadConsecutiveArtists(sameArtist, limit: 20)
+        #expect(result.count == 20)
+        #expect(result.map(\.id) == Array(1...20))
+
+        // Mixed artists must still avoid consecutive duplicates when alternatives exist.
+        let mixed = [
+            makeItem(1, artist: "Jay"),
+            makeItem(2, artist: "Jay"),
+            makeItem(3, artist: "Faye"),
+            makeItem(4, artist: "Eason"),
+        ]
+        let spreadMixed = UserTasteProfile.spreadConsecutiveArtists(mixed, limit: 4)
+        #expect(spreadMixed.map(\.id) == [1, 3, 2, 4])
+    }
+
+    @Test("v1.6.1 Clean-install MV fallback providers, JSONP/protocol parsing & KuGou HTTP preservation")
+    @MainActor
+    func cleanInstallMVFallbackResolverAndProtocolSafety() {
+        // 1. Even with zero `media.mv@1` plugins installed (public build default),
+        //    availableMVProviders MUST return NetEase, QQ, and KuGou native fallback providers.
+        let providers = MusicVideoService.shared.availableMVProviders(prioritizing: .qishui)
+        #expect(providers.contains(.netease))
+        #expect(providers.contains(.qq))
+        #expect(providers.contains(.kugou))
+
+        // 2. Display names stay localized even when platform plugins are absent.
+        #expect(MusicVideoService.providerDisplayName(for: "netease") == "网易云")
+        #expect(MusicVideoService.providerDisplayName(for: "qq").replacingOccurrences(of: " ", with: "") == "QQ音乐")
+        #expect(MusicVideoService.providerDisplayName(for: "kugou") == "酷狗")
+
+        // 3. NetEase song-linked + MV detail fallback parsing.
+        let neSearchJSON: [String: Any] = [
+            "result": [
+                "songs": [
+                    [
+                        "name": "Test Song",
+                        "mvid": 54321,
+                        "duration": 215000,
+                        "artists": [["name": "Sample Artist"]],
+                        "album": ["picUrl": "http://img.example.local/cover.jpg"],
+                    ]
+                ]
+            ]
+        ]
+        let neHits = NativeMusicVideoFallbackResolver.parseNetEaseSongSearchHits(neSearchJSON)
+        #expect(neHits.count == 1)
+        #expect(neHits[0].id == "54321")
+        #expect(neHits[0].isOfficialDirect == true)
+        #expect(neHits[0].coverURL == "https://img.example.local/cover.jpg")
+
+        let neDetailJSON: [String: Any] = [
+            "data": [
+                "name": "Test Song",
+                "artistName": "Sample Artist",
+                "duration": 215000,
+                "brs": [
+                    "1080": "http://cdn.example.local/1080.mp4",
+                    "720": "http://cdn.example.local/720.mp4",
+                ]
+            ]
+        ]
+        let neStream = NativeMusicVideoFallbackResolver.parseNetEaseMVDetailStream(
+            neDetailJSON, mvID: "54321", fallbackTitle: "Test Song",
+            fallbackArtist: "Sample Artist", fallbackCoverURL: nil, fallbackDuration: 0
+        )
+        #expect(neStream?.variants.count == 2)
+        #expect(neStream?.variants.first?.url.scheme == "https")
+        #expect(neStream?.variants.first?.headers["Referer"] == "https://music.163.com/")
+
+        // 4. QQ JSONP unwrap, <em> stripping, and freeflow_url resolution (preserves HTTP when no HTTPS exists).
+        let jsonp = Data("callback({\"data\":{\"mv\":{\"list\":[{\"v_id\":\"v001test\",\"mv_name\":\"<em>Demo</em> MV\",\"singer_name\":\"<em>Singer</em>\",\"duration\":200}]}}})".utf8)
+        let unwrapped = NativeMusicVideoFallbackResolver.unwrapJSONP(jsonp)
+        let qqSearchObj = (try? JSONSerialization.jsonObject(with: unwrapped)) as? [String: Any] ?? [:]
+        let qqHits = NativeMusicVideoFallbackResolver.parseQQMVSearchHits(qqSearchObj)
+        #expect(qqHits.count == 1)
+        #expect(qqHits[0].id == "v001test")
+        #expect(qqHits[0].title == "Demo MV")
+        #expect(qqHits[0].artist == "Singer")
+
+        let qqURLJSON: [String: Any] = [
+            "getMvUrl": [
+                "data": [
+                    "v001test": [
+                        "mp4": [
+                            ["filetype": 40, "freeflow_url": ["http://mv.qq.example.local/1080.mp4"]],
+                            ["filetype": 30, "freeflow_url": ["https://mv.qq.example.local/720.mp4"]],
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        let qqStream = NativeMusicVideoFallbackResolver.parseQQMVUrlsStream(
+            qqURLJSON, vid: "v001test", fallbackTitle: "Demo MV",
+            fallbackArtist: "Singer", fallbackCoverURL: nil, fallbackDuration: 200
+        )
+        #expect(qqStream?.variants.count == 2)
+        #expect(qqStream?.variants.first(where: { $0.resolution == 1080 })?.url.scheme == "http")
+        #expect(qqStream?.variants.first(where: { $0.resolution == 720 })?.url.scheme == "https")
+
+        // 5. KuGou MUST preserve original http:// CDN protocol (rewriting to https:// breaks TLS cert CN).
+        let kgDetailJSON: [String: Any] = [
+            "songname": "Demo Song",
+            "singer": "Demo Singer",
+            "mvdata": [
+                "rq": ["downurl": "http://fsmvpc.kugou.com/demo1080.mp4"],
+                "hd": ["downurl": "", "backupdownurl": ["http://fsmvpc.tx.kugou.com/demo720.mp4"]],
+            ]
+        ]
+        let kgStream = NativeMusicVideoFallbackResolver.parseKugouMVDetailStream(
+            kgDetailJSON, hash: "ABCDEF1234567890", fallbackTitle: "",
+            fallbackArtist: "", fallbackCoverURL: nil, fallbackDuration: 190
+        )
+        #expect(kgStream?.variants.count == 2)
+        #expect(kgStream?.variants.first(where: { $0.resolution == 1080 })?.url.absoluteString == "http://fsmvpc.kugou.com/demo1080.mp4")
+        #expect(kgStream?.variants.first(where: { $0.resolution == 720 })?.url.absoluteString == "http://fsmvpc.tx.kugou.com/demo720.mp4")
+
+        // 6. Traditional Chinese Spotify/Apple Music metadata + bilingual slash titles + English artist aliases
+        //    (directly reproducing real user log failures for 《最偉大的作品》《晴天》《楓》《聽媽媽的話》).
+        let bilingualGreatest = MusicVideoSearchHit(
+            id: "i0043gp575k", providerRaw: MusicProvider.qq.rawValue,
+            title: "最伟大的作品 / Greatest Works of Art", artist: "周杰伦", coverURL: nil, duration: 306
+        )
+        let promoBumper13s = MusicVideoSearchHit(
+            id: "d00436yjt2l", providerRaw: MusicProvider.qq.rawValue,
+            title: "周杰伦《最伟大的作品》QQ音乐正售ID-专辑", artist: "周杰伦", coverURL: nil, duration: 13
+        )
+        let rankedGreatest = MusicVideoMatchScorer.rankCandidates(
+            [promoBumper13s, bilingualGreatest],
+            trackTitle: "最偉大的作品", trackArtist: "周杰倫", trackDuration: 244, trackProvider: MusicProvider(rawValue: "spotify")!
+        )
+        #expect(rankedGreatest.count == 1)
+        #expect(rankedGreatest.first?.hit.id == "i0043gp575k")
+
+        let qingtianOfficial = MusicVideoSearchHit(
+            id: "w0026q7f01a", providerRaw: MusicProvider.qq.rawValue,
+            title: "晴天", artist: "周杰伦", coverURL: nil, duration: 317
+        )
+        let qingtianCover = MusicVideoSearchHit(
+            id: "14514682", providerRaw: MusicProvider.netease.rawValue,
+            title: "晴天", artist: "高伟", coverURL: nil, duration: 192
+        )
+        let rankedQingtian = MusicVideoMatchScorer.rankCandidates(
+            [qingtianCover, qingtianOfficial],
+            trackTitle: "晴天", trackArtist: "周杰倫", trackDuration: 269, trackProvider: MusicProvider(rawValue: "spotify")!
+        )
+        #expect(rankedQingtian.count == 1)
+        #expect(rankedQingtian.first?.hit.id == "w0026q7f01a")
+
+        // Single-char Traditional title "楓" matches Simplified "枫" and "周杰伦 - 枫"
+        let mapleHit = MusicVideoSearchHit(
+            id: "a0012fdgwi0", providerRaw: MusicProvider.qq.rawValue,
+            title: "周杰伦 - 枫", artist: "周杰伦", coverURL: nil, duration: 283
+        )
+        #expect(MusicVideoMatchScorer.score(
+            hit: mapleHit, trackTitle: "楓", trackArtist: "周杰倫",
+            trackDuration: 275, trackProvider: MusicProvider(rawValue: "spotify")!
+        ) != nil)
+
+        // Traditional "聽媽媽的話" + English artist alias "Jay Chou"
+        let mamaHit = MusicVideoSearchHit(
+            id: "u0012xltd8y", providerRaw: MusicProvider.qq.rawValue,
+            title: "听妈妈的话", artist: "周杰伦", coverURL: nil, duration: 264
+        )
+        #expect(MusicVideoMatchScorer.score(
+            hit: mamaHit, trackTitle: "聽媽媽的話", trackArtist: "Jay Chou",
+            trackDuration: 265, trackProvider: MusicProvider(rawValue: "spotify")!
+        ) != nil)
     }
 }

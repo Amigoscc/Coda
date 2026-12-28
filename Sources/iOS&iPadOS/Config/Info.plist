@@ -4,6 +4,8 @@
 <dict>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
     <!-- The share sheet's 存储图像 for the listening report card. -->
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>用于将听歌报告或歌词分享卡片保存到系统相册。</string>
@@ -19,6 +21,7 @@
         <string>_googlecast._tcp</string>
         <string>_raop._tcp</string>
         <string>_http._tcp</string>
+        <string>_coda-together._tcp</string>
     </array>
     <!-- An empty UILaunchScreen opts the app into native full-screen rendering
          on every device. It MUST be declared explicitly here: the
@@ -55,6 +58,7 @@
             <key>CFBundleURLSchemes</key>
             <array>
                 <string>coda</string>
+                <string>coda-widget</string>
             </array>
         </dict>
     </array>
@@ -100,6 +104,8 @@
     <string>$(CODA_REPOSITORY)</string>
     <key>CodaDeveloperName</key>
     <string>$(CODA_DEVELOPER_NAME)</string>
+    <key>CodaGitCommit</key>
+    <string>$(CODA_GIT_COMMIT)</string>
     <!-- CarPlay is deliberately absent from this file. UISupportsCarPlay and the
          CPTemplateApplicationSceneSessionRoleApplication scene declaration are injected
          into a generated copy of this plist by `make configure-carplay`, because the

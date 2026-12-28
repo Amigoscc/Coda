@@ -32,6 +32,8 @@ struct DrivingModePlayerView: View {
     @State private var showSleepTimer = false
     @State private var showRecognition = false
     @State private var showQueueDrawer = false
+    @State private var showModePicker = false
+    @State private var showPlaylistSwitcher = false
 
     private static let quickPresetIDs: [String] = [
         "builtin.apple_digital_master",
@@ -129,6 +131,15 @@ struct DrivingModePlayerView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 #endif
+        }
+        .sheet(isPresented: $showModePicker) {
+            PlaybackModePickerSheet()
+                .environmentObject(player)
+        }
+        .sheet(isPresented: $showPlaylistSwitcher) {
+            QuickPlaylistSwitcherSheet()
+                .environmentObject(player)
+                .environmentObject(account)
         }
     }
 
@@ -358,8 +369,8 @@ struct DrivingModePlayerView: View {
             Spacer(minLength: 0)
 
             Button {
-                player.refreshCarBluetoothNowPlaying()
-                ToastCenter.shared.show("已重新同步车机歌名与控制")
+                let msg = player.refreshCarBluetoothNowPlaying(userInitiated: true)
+                ToastCenter.shared.show(msg)
             } label: {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 15, weight: .semibold))
@@ -1028,11 +1039,19 @@ struct DrivingModePlayerView: View {
             }
 
             drivingQuickButton(
-                icon: player.repeatMode == .one ? "repeat.1" : "repeat",
-                label: player.repeatMode == .one ? "单曲" : (player.repeatMode == .all ? "循环" : "顺序"),
-                tint: player.repeatMode == .off ? .white.opacity(0.78) : Theme.accent
+                icon: "music.note.list",
+                label: "歌单",
+                tint: player.pendingPlaylistSwitch != nil ? Theme.accent : .white
             ) {
-                player.cycleRepeatMode()
+                showPlaylistSwitcher = true
+            }
+
+            drivingQuickButton(
+                icon: player.playbackMode.symbolName,
+                label: player.playbackMode.shortTitle,
+                tint: player.playbackMode.isHighlighted ? Theme.accent : .white.opacity(0.84)
+            ) {
+                showModePicker = true
             }
         }
     }
@@ -1043,9 +1062,11 @@ struct DrivingModePlayerView: View {
                 Image(systemName: icon)
                     .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(tint)
+                    .modifier(PlayerSymbolTransition(symbol: icon))
                 Text(label)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.white.opacity(0.88))
+                    .contentTransition(.opacity)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)

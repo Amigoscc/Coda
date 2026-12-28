@@ -8,10 +8,17 @@ struct CodaIOSApp: App {
         WindowGroup {
             IOSMainWindow()
                 .onOpenURL { url in
-                    guard url.scheme?.lowercased() == "coda" else { return }
+                    let scheme = url.scheme?.lowercased()
+                    if scheme == "coda-widget" {
+                        WidgetSyncBridge.shared.handleWidgetOpenURL(url)
+                        return
+                    }
+                    guard scheme == "coda" else { return }
                     let host = (url.host ?? "").lowercased()
                     if host == "nowplaying" || host == "player" {
                         SiriPlaybackBridge.shared.openNowPlayingIfActive()
+                    } else if host == "listen-together" {
+                        ListenTogetherService.shared.handleInviteURL(url)
                     }
                 }
         }
@@ -25,9 +32,18 @@ final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
         // Defer hardware/scene observers past `didFinishLaunching` so sandboxed containers
         // (e.g. zContainer / LiveContainer on iOS 16–27) finish hooking UIWindowScene before activation.
         DispatchQueue.main.async {
+            CrashReportManager.shared.install()
             PerformanceMonitor.shared.start()
             ShakeOrientationController.shared.activate()
             FoliaExternalDisplayController.shared.activate()
+            #if canImport(ActivityKit)
+            if #available(iOS 16.2, *) {
+                WidgetSyncBridge.shared.onLiveActivitySnapshot = { snapshot in
+                    CodaPlaybackLiveActivityManager.shared.apply(snapshot)
+                }
+            }
+            #endif
+            WidgetSyncBridge.shared.start()
         }
         return true
     }
@@ -49,6 +65,78 @@ final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
         ShakeOrientationController.supportedOrientations
     }
 }
+
+// MARK: - Lock Screen Live Activity Manager (Interactive Mode / Shuffle / Playlist / Like)
+
+#if canImport(ActivityKit)
+import ActivityKit
+
+@available(iOS 16.2, *)
+@MainActor
+final class CodaPlaybackLiveActivityManager {
+    static let shared = CodaPlaybackLiveActivityManager()
+    private var currentActivity: Activity<CodaPlaybackActivityAttributes>?
+
+    private init() {
+        currentActivity = Activity<CodaPlaybackActivityAttributes>.activities.first
+    }
+
+    func apply(_ snapshot: WidgetSyncBridge.LiveActivitySnapshot) {
+        let shouldShow = snapshot.isEnabled
+            && !snapshot.title.isEmpty
+            && snapshot.title != "暂无播放"
+            && ActivityAuthorizationInfo().areActivitiesEnabled
+
+        guard shouldShow else {
+            endAll()
+            return
+        }
+
+        let state = CodaPlaybackActivityAttributes.ContentState(
+            title: snapshot.title,
+            artist: snapshot.artist,
+            playlistTitle: snapshot.playlistTitle,
+            isPlaying: snapshot.isPlaying,
+            playbackModeRaw: snapshot.playbackModeRaw,
+            playbackModeShortTitle: snapshot.playbackModeShortTitle,
+            playbackModeSymbol: snapshot.playbackModeSymbol,
+            liked: snapshot.liked,
+            elapsed: snapshot.elapsed,
+            duration: snapshot.duration,
+            updatedAt: Date()
+        )
+        let content = ActivityContent(state: state, staleDate: nil)
+
+        if let activity = currentActivity ?? Activity<CodaPlaybackActivityAttributes>.activities.first {
+            currentActivity = activity
+            Task {
+                await activity.update(content)
+            }
+        } else {
+            do {
+                currentActivity = try Activity<CodaPlaybackActivityAttributes>.request(
+                    attributes: CodaPlaybackActivityAttributes(appName: "Coda"),
+                    content: content,
+                    pushType: nil
+                )
+            } catch {
+                // System may refuse when Live Activities are disabled or app is suspended in background.
+            }
+        }
+    }
+
+    private func endAll() {
+        let existing = Activity<CodaPlaybackActivityAttributes>.activities
+        currentActivity = nil
+        guard !existing.isEmpty else { return }
+        Task {
+            for activity in existing {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+}
+#endif
 
 // MARK: - CarPlay
 

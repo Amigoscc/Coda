@@ -269,6 +269,24 @@ enum PlaybackQualityLevel: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Controls the left-side feedback slot inside the native translucent iOS Lock Screen
+/// media card (`MPRemoteCommandCenter`), without adding a separate black Live Activity bar.
+enum LockScreenLeftActionStyle: String, CaseIterable, Identifiable, Sendable {
+    case likeAndModeMenu
+    case modeCycleOnly
+    case likeOnly
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .likeAndModeMenu: return "喜欢 + 切换播放模式菜单（···）"
+        case .modeCycleOnly: return "一键切换随机 / 播放模式"
+        case .likeOnly: return "仅喜欢收藏（★）"
+        }
+    }
+}
+
 /// Where live synced lyrics are injected into AVRCP Now Playing metadata on car Bluetooth / Lock Screen.
 enum CarBluetoothLyricsMode: String, CaseIterable, Identifiable {
     case title
@@ -590,6 +608,9 @@ final class SettingsManager: ObservableObject {
         static let gaplessPlaybackEnabled = "settings.gaplessPlaybackEnabled"
         static let embedAudioMetadataOnDownload = "settings.embedAudioMetadataOnDownload"
         static let lockScreenFullScreenArtworkEnabled = "settings.lockScreenFullScreenArtworkEnabled"
+        static let unifiedPlaybackControlsEnabled = "settings.unifiedPlaybackControlsEnabled"
+        static let lockScreenLiveActivityControlsEnabled = "settings.lockScreenLiveActivityControlsEnabled.v2"
+        static let lockScreenLeftActionStyle = "settings.lockScreenLeftActionStyle"
         static let detailMotionCoversEnabled = "settings.detailMotionCoversEnabled"
         static let safariBarScrollCollapseEnabled = "settings.safariBarScrollCollapseEnabled"
         static let bluetoothDrivingTriggerMode = "settings.bluetoothDrivingTriggerMode"
@@ -684,7 +705,15 @@ final class SettingsManager: ObservableObject {
         }
     }
 
-    /// Whether the current network is metered, so the cellular slider applies.
+    @Published var splitPlaybackQuality = PlaybackEnhancements.splitsNetworks() {
+        didSet {
+            UserDefaults.standard.set(splitPlaybackQuality, forKey: PlaybackEnhancements.networkQuality)
+            if knowsNetwork { updateNetwork(metered: lastMeteredNetwork) }
+        }
+    }
+    private var lastMeteredNetwork = false
+
+    /// Whether the metered slider is in effect, not a permission to download.
     @Published private(set) var usesCellularQuality = false
 
     /// Asks for the spatial mix (Dolby Atmos and the like) first, whatever
@@ -711,10 +740,12 @@ final class SettingsManager: ObservableObject {
     /// playback preference. The first report always applies, since the tier
     /// restored from the last session may belong to the other network.
     func updateNetwork(metered: Bool) {
-        guard !knowsNetwork || metered != usesCellularQuality else { return }
+        lastMeteredNetwork = metered
+        let useCellular = splitPlaybackQuality && metered
+        guard !knowsNetwork || useCellular != usesCellularQuality else { return }
         let previous = activePlaybackQuality
         knowsNetwork = true
-        usesCellularQuality = metered
+        usesCellularQuality = useCellular
         applyActiveLevel()
         let level = activePlaybackQuality
         RunLog.info(.settings, "当前网络：\(metered ? "蜂窝/计费网络" : "Wi-Fi/常规网络")，期望音质 \(level.title)")
@@ -839,7 +870,9 @@ final class SettingsManager: ObservableObject {
 
     /// Karaoke-style word-by-word highlighting when the song has verbatim
     /// (yrc) lyrics; falls back to line highlighting when it doesn't.
-    @Published private(set) var verbatimLyrics = true
+    @Published var verbatimLyrics: Bool {
+        didSet { UserDefaults.standard.set(verbatimLyrics, forKey: Keys.verbatimLyrics) }
+    }
 
     /// Floating desktop lyrics window (LyricsX-style).
     @Published var showDesktopLyrics: Bool {
@@ -885,6 +918,12 @@ final class SettingsManager: ObservableObject {
             UserDefaults.standard.set(enhancedFeaturesEnabled, forKey: Keys.enhancedFeaturesEnabled)
             AudioSpectrum.shared.setPowerSaverBypass(lowPowerMode || !enhancedFeaturesEnabled)
             AudioStudioManager.shared.broadcast()
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                NowPlayingManager.shared.applyLockScreenArtworkPreference()
+            }
+            #endif
+            NowPlayingManager.shared.reassertRemoteCommands()
             NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
             NotificationCenter.default.post(name: .codaEnhancedFeaturesChanged, object: enhancedFeaturesEnabled)
         }
@@ -931,9 +970,13 @@ final class SettingsManager: ObservableObject {
             UserDefaults.standard.set(lockScreenFullScreenArtworkEnabled, forKey: Keys.lockScreenFullScreenArtworkEnabled)
             #if os(iOS)
             if #available(iOS 26.0, *) {
+                if lockScreenFullScreenArtworkEnabled && lockScreenCoverLyricsEnabled {
+                    lockScreenCoverLyricsEnabled = false
+                }
                 NowPlayingManager.shared.applyLockScreenArtworkPreference()
             }
             #endif
+            NowPlayingManager.shared.reassertRemoteCommands()
             NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
         }
     }
@@ -1179,6 +1222,12 @@ final class SettingsManager: ObservableObject {
             if motionCoverEnabled && !oldValue {
                 MotionCoverStore.shared.clearNegativeCache()
             }
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                NowPlayingManager.shared.applyLockScreenArtworkPreference()
+            }
+            #endif
+            NowPlayingManager.shared.reassertRemoteCommands()
         }
     }
 
@@ -1264,6 +1313,7 @@ final class SettingsManager: ObservableObject {
     @Published var lockScreenLyricsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(lockScreenLyricsEnabled, forKey: Keys.lockScreenLyricsEnabled)
+            NowPlayingManager.shared.reassertRemoteCommands()
             NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
         }
     }
@@ -1271,6 +1321,7 @@ final class SettingsManager: ObservableObject {
     @Published var lockScreenLyricsMode: CarBluetoothLyricsMode {
         didSet {
             UserDefaults.standard.set(lockScreenLyricsMode.rawValue, forKey: Keys.lockScreenLyricsMode)
+            NowPlayingManager.shared.reassertRemoteCommands()
             NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
         }
     }
@@ -1278,6 +1329,12 @@ final class SettingsManager: ObservableObject {
     @Published var lockScreenCoverLyricsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(lockScreenCoverLyricsEnabled, forKey: Keys.lockScreenCoverLyricsEnabled)
+            #if os(iOS)
+            if #available(iOS 26.0, *), lockScreenCoverLyricsEnabled && lockScreenFullScreenArtworkEnabled {
+                lockScreenFullScreenArtworkEnabled = false
+            }
+            #endif
+            NowPlayingManager.shared.reassertRemoteCommands()
             NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
         }
     }
@@ -1515,6 +1572,7 @@ final class SettingsManager: ObservableObject {
                 NowPlayingManager.shared.applyLockScreenArtworkPreference()
             }
             #endif
+            NowPlayingManager.shared.reassertRemoteCommands()
         }
     }
 
@@ -1523,6 +1581,9 @@ final class SettingsManager: ObservableObject {
         didSet {
             RunLog.setting("接收开发者远端公告与节日提示", oldValue, remoteAnnouncementsEnabled)
             UserDefaults.standard.set(remoteAnnouncementsEnabled, forKey: Keys.remoteAnnouncementsEnabled)
+            if !remoteAnnouncementsEnabled {
+                RemoteAnnouncementService.shared.cancelAutoCheck()
+            }
         }
     }
 
@@ -1621,6 +1682,33 @@ final class SettingsManager: ObservableObject {
     @Published var lyricShareCustomSignature: String {
         didSet {
             UserDefaults.standard.set(lyricShareCustomSignature, forKey: Keys.lyricShareCustomSignature)
+        }
+    }
+
+    /// True: Left quick playlist switcher + Right unified 5-mode icon (tap cycle / long-press menu).
+    /// False: Classic left shuffle + right repeat icon buttons.
+    @Published var unifiedPlaybackControlsEnabled: Bool {
+        didSet {
+            RunLog.setting("新版快捷歌单与统一播放模式按钮", oldValue, unifiedPlaybackControlsEnabled)
+            UserDefaults.standard.set(unifiedPlaybackControlsEnabled, forKey: Keys.unifiedPlaybackControlsEnabled)
+        }
+    }
+
+    /// Shows an optional extra black Live Activity card on the Lock Screen (default OFF so
+    /// the Dynamic Island stays clean with the system default cover + waveform).
+    @Published var lockScreenLiveActivityControlsEnabled: Bool {
+        didSet {
+            RunLog.setting("锁屏额外底部实时活动卡片", oldValue, lockScreenLiveActivityControlsEnabled)
+            UserDefaults.standard.set(lockScreenLiveActivityControlsEnabled, forKey: Keys.lockScreenLiveActivityControlsEnabled)
+        }
+    }
+
+    /// Left-side action inside the native translucent iOS Lock Screen Now Playing card.
+    @Published var lockScreenLeftActionStyle: LockScreenLeftActionStyle {
+        didSet {
+            RunLog.setting("锁屏透明播控栏左侧按钮", oldValue.rawValue, lockScreenLeftActionStyle.rawValue)
+            UserDefaults.standard.set(lockScreenLeftActionStyle.rawValue, forKey: Keys.lockScreenLeftActionStyle)
+            NowPlayingManager.shared.reassertRemoteCommands()
         }
     }
 
@@ -1732,6 +1820,12 @@ final class SettingsManager: ObservableObject {
             UserDefaults.standard.set(lowPowerMode, forKey: Keys.lowPowerMode)
             AudioSpectrum.shared.setPowerSaverBypass(lowPowerMode || !enhancedFeaturesEnabled)
             AudioStudioManager.shared.broadcast()
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                NowPlayingManager.shared.applyLockScreenArtworkPreference()
+            }
+            #endif
+            NowPlayingManager.shared.reassertRemoteCommands()
             NotificationCenter.default.post(name: .codaLowPowerModeChanged, object: lowPowerMode)
             RunLogStore.shared.log(
                 category: .system,
@@ -1876,8 +1970,10 @@ final class SettingsManager: ObservableObject {
 
     static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
 
-    /// Retained for compatibility with existing views and older sync records.
-    @Published private(set) var showMainWindowAmbientBackground = false
+    /// Kept local so legacy sync records cannot reset the user's choice.
+    @Published var showMainWindowAmbientBackground: Bool {
+        didSet { UserDefaults.standard.set(showMainWindowAmbientBackground, forKey: Keys.mainWindowAmbientBackground) }
+    }
 
     /// Multiplier applied to the main interface's artwork tint.
     @Published var mainWindowAmbientBackgroundIntensity: Double {
@@ -1888,6 +1984,45 @@ final class SettingsManager: ObservableObject {
             )
         }
     }
+    /// Reloads portable published settings after a local backup import so UI
+    /// updates immediately without requiring a cold relaunch.
+    func reloadFromDefaults(_ defaults: UserDefaults = .standard) {
+        if let v = defaults.string(forKey: Keys.wifiQuality).flatMap(PlaybackQualityLevel.init) {
+            wifiPlaybackQuality = v
+        }
+        if let v = defaults.string(forKey: Keys.cellularQuality).flatMap(PlaybackQualityLevel.init) {
+            cellularPlaybackQuality = v
+        }
+        if let v = defaults.object(forKey: Keys.preferSpatialAudio) as? Bool { preferSpatialAudio = v }
+        if let v = defaults.object(forKey: Keys.unifiedPlaybackControlsEnabled) as? Bool { unifiedPlaybackControlsEnabled = v }
+        if let v = defaults.object(forKey: Keys.lockScreenLiveActivityControlsEnabled) as? Bool { lockScreenLiveActivityControlsEnabled = v }
+        if let v = defaults.string(forKey: Keys.lockScreenLeftActionStyle).flatMap(LockScreenLeftActionStyle.init) { lockScreenLeftActionStyle = v }
+        if let v = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) { playbackSourceMode = v }
+        if let v = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) { downloadQuality = v }
+        if let v = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) { appearance = v }
+        if let v = defaults.object(forKey: Keys.showTranslation) as? Bool { showLyricsTranslation = v }
+        if let v = defaults.string(forKey: Keys.annotation).flatMap(LyricsAnnotation.init) { lyricsAnnotation = v }
+        if let v = defaults.object(forKey: Keys.verbatimLyrics) as? Bool { verbatimLyrics = v }
+        if let v = defaults.object(forKey: Keys.enhancedFeaturesEnabled) as? Bool { enhancedFeaturesEnabled = v }
+        if let v = defaults.object(forKey: Keys.mvFeatureEnabled) as? Bool { mvFeatureEnabled = v }
+        if let v = defaults.object(forKey: Keys.autoPlayOnLaunchEnabled) as? Bool { autoPlayOnLaunchEnabled = v }
+        if let v = defaults.object(forKey: Keys.gaplessPlaybackEnabled) as? Bool { gaplessPlaybackEnabled = v }
+        if let v = defaults.object(forKey: Keys.automix) as? Bool { automixEnabled = v }
+        if let v = defaults.object(forKey: Keys.localAudioLibraryEnabled) as? Bool { localAudioLibraryEnabled = v }
+        if let v = defaults.object(forKey: Keys.localPlaylistsEnabled) as? Bool { localPlaylistsEnabled = v }
+        if let v = defaults.object(forKey: Keys.mainWindowAmbientBackground) as? Bool { showMainWindowAmbientBackground = v }
+        if let v = defaults.object(forKey: Keys.mainWindowAmbientBackgroundIntensity) as? Double {
+            mainWindowAmbientBackgroundIntensity = v
+        }
+        if let v = defaults.object(forKey: Keys.foliaKineticLyricsEnabled) as? Bool { foliaKineticLyricsEnabled = v }
+        if let v = defaults.object(forKey: Keys.chorusPreviewModeEnabled) as? Bool { chorusPreviewModeEnabled = v }
+        if let v = defaults.object(forKey: Keys.mergedCollectionEnabled) as? Bool { mergedCollectionEnabled = v }
+        if let v = defaults.object(forKey: Keys.aggregateRoamingEnabled) as? Bool { aggregateRoamingEnabled = v }
+        if let v = defaults.object(forKey: Keys.lowPowerMode) as? Bool { lowPowerMode = v }
+        if let v = defaults.object(forKey: Keys.desktopLyrics) as? Bool { showDesktopLyrics = v }
+        objectWillChange.send()
+    }
+
     private init() {
         let defaults = UserDefaults.standard
         let storedQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
@@ -1931,7 +2066,7 @@ final class SettingsManager: ObservableObject {
         let annotation = storedAnnotation == .furigana ? LyricsAnnotation.off : storedAnnotation
         lyricsAnnotation = annotation
         defaults.set(annotation.rawValue, forKey: Keys.annotation)
-        defaults.set(true, forKey: Keys.verbatimLyrics)
+        verbatimLyrics = defaults.object(forKey: Keys.verbatimLyrics) as? Bool ?? true
         Keys.legacySourceKeys.forEach(defaults.removeObject(forKey:))
         // Keep upstream update checks off by default in Studio builds.
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? false
@@ -1944,6 +2079,10 @@ final class SettingsManager: ObservableObject {
         enhancedEasterEggUnlocked = defaults.object(forKey: Keys.enhancedEasterEggUnlocked) as? Bool ?? storedEnhanced
         embedAudioMetadataOnDownload = defaults.object(forKey: Keys.embedAudioMetadataOnDownload) as? Bool ?? true
         lockScreenFullScreenArtworkEnabled = defaults.object(forKey: Keys.lockScreenFullScreenArtworkEnabled) as? Bool ?? true
+        unifiedPlaybackControlsEnabled = defaults.object(forKey: Keys.unifiedPlaybackControlsEnabled) as? Bool ?? true
+        lockScreenLiveActivityControlsEnabled = defaults.object(forKey: Keys.lockScreenLiveActivityControlsEnabled) as? Bool ?? false
+        lockScreenLeftActionStyle = defaults.string(forKey: Keys.lockScreenLeftActionStyle)
+            .flatMap(LockScreenLeftActionStyle.init) ?? .likeAndModeMenu
         detailMotionCoversEnabled = defaults.object(forKey: Keys.detailMotionCoversEnabled) as? Bool ?? true
         safariBarScrollCollapseEnabled = defaults.object(forKey: Keys.safariBarScrollCollapseEnabled) as? Bool ?? true
         let legacyAutoDriving = defaults.object(forKey: Keys.autoDrivingModeOnBluetooth) as? Bool ?? true
@@ -2043,7 +2182,7 @@ final class SettingsManager: ObservableObject {
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
-        defaults.set(false, forKey: Keys.mainWindowAmbientBackground)
+        showMainWindowAmbientBackground = defaults.bool(forKey: Keys.mainWindowAmbientBackground)
         let storedAmbientBackgroundIntensity = defaults.object(
             forKey: Keys.mainWindowAmbientBackgroundIntensity
         ) as? Double ?? 1
